@@ -1,0 +1,39 @@
+name: نشر الصفحة
+
+# أُضيف في هذه النسخة: المستودع الأصلي بلا ملف نشر، ومصدر Pages هنا هو GitHub Actions.
+# ينشر بعد كل تحديث ناجح للبيانات، وعند تعديل ملفات الصفحة، وبالتشغيل اليدوي.
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["data/**"]
+  workflow_run:
+    workflows: ["تحديث بيانات قطاع البنوك السعودية"]
+    types: [completed]
+  workflow_dispatch:
+
+permissions:
+  pages: write
+  id-token: write
+  contents: read
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: .
+      - id: deployment
+        uses: actions/deploy-pages@v4
