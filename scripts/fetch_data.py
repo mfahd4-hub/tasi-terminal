@@ -906,8 +906,46 @@ def classify(accumulation_score, rsi):
     return "محايد"
 
 
-# Yahoo يُفرغ أسعار آخر جلسة لساعات بعد الإغلاق. لو عُبّئت بسعر اليوم السابق لظهر سعر قديم على أنه الإغلاق، فنُبقي آخر قراءة محفوظة.
+# التاريخ اليومي في Yahoo يُفرغ سعر آخر جلسة ليلًا أو يحذف يومها حتى اليوم التالي، فيظهر سعر قديم على أنه الإغلاق أو تغيّر يومين على أنه يوم.
+# نعيد بناء اليوم الناقص من أسعار الساعة ومن «السعر الحالي» و«الإغلاق السابق» الرسميين، وإن تعذّر نُبقي آخر قراءة محفوظة.
 BLANK = "blank"
+REFERENCE = {"sa": "2222.SR", "us": "AAPL"}   # سهم يتداول كل جلسة، نعرف منه أيام الجلسات الأخيرة
+BARS = ["Open", "High", "Low", "Close", "Volume"]
+
+
+def recent_sessions(market_key):
+    try:
+        hours = yf.Ticker(REFERENCE[market_key]).history(period="5d", interval="1h")
+        return sorted({t.date() for t in hours.index[hours["Close"].notna()]})[-3:]
+    except Exception as e:
+        print(f"[تنبيه] تعذرت معرفة أيام الجلسات الأخيرة ({market_key}): {e}")
+        return []
+
+
+def repair_history(symbol, hist, sessions):
+    have = {t.date() for t in hist.index[hist["Close"].notna()]}
+    gaps = [d for d in sessions if d not in have]
+    if not gaps:
+        return hist
+    ticker = yf.Ticker(symbol)
+    hours = ticker.history(period="5d", interval="1h").dropna(subset=["Close"])
+    ticker.history(period="1d", interval="1d")
+    meta = ticker.history_metadata
+    last = meta.get("regularMarketTime")
+    last = pd.Timestamp(last, unit="s", tz="UTC") if isinstance(last, (int, float)) else pd.Timestamp(last)
+    last = last.tz_convert(hist.index.tz).date()
+    before = max((d for d in sessions if d < last), default=None)
+    official = {before: meta.get("chartPreviousClose"), last: meta.get("regularMarketPrice")}
+    rows = {}
+    for day in gaps:
+        bars = hours[hours.index.date == day]
+        if len(bars):
+            rows[pd.Timestamp(day).tz_localize(hist.index.tz)] = [
+                bars["Open"].iloc[0], bars["High"].max(), bars["Low"].min(), official.get(day) or bars["Close"].iloc[-1], bars["Volume"].sum()]
+    if not rows:
+        return hist
+    new = pd.DataFrame.from_dict(rows, orient="index", columns=BARS).astype(float)
+    return pd.concat([hist.loc[~hist.index.isin(new.index), BARS].astype(float), new]).sort_index()
 
 
 def load_saved():
@@ -918,7 +956,7 @@ def load_saved():
         return {}
 
 
-def analyze_ticker(symbol, name):
+def analyze_ticker(symbol, name, sessions=()):
     try:
         hist = yf.Ticker(symbol).history(period="1y", interval="1d")
     except Exception as e:
@@ -926,6 +964,10 @@ def analyze_ticker(symbol, name):
         return None
     if hist is None or len(hist) < 30:
         return None
+    try:
+        hist = repair_history(symbol, hist, sessions)
+    except Exception as e:
+        print(f"[تنبيه] {symbol} ({name}): تعذر إكمال آخر جلسة -> {e}")
     if math.isnan(hist["Close"].iloc[-1]):
         return BLANK
 
@@ -993,12 +1035,12 @@ def main():
     saved = load_saved()
 
     for market_key, market in SECTORS.items():
-        sectors_out, blank = [], 0
+        sectors_out, blank, sessions = [], 0, recent_sessions(market_key)
         old = {s["code"]: s for sec in saved.get(market_key, {}).get("sectors", []) for s in sec["stocks"]}
         for sector_name, tickers in market["sectors"].items():
             stocks = []
             for symbol, name in tickers.items():
-                row = analyze_ticker(symbol, name)
+                row = analyze_ticker(symbol, name, sessions)
                 if row is BLANK:
                     blank += 1
                     row = old.get(symbol.replace(".SR", ""))
