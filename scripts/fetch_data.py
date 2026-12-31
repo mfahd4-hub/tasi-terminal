@@ -906,6 +906,18 @@ def classify(accumulation_score, rsi):
     return "محايد"
 
 
+# Yahoo يُفرغ أسعار آخر جلسة لساعات بعد الإغلاق. لو عُبّئت بسعر اليوم السابق لظهر سعر قديم على أنه الإغلاق، فنُبقي آخر قراءة محفوظة.
+BLANK = "blank"
+
+
+def load_saved():
+    try:
+        with open(OUTPUT_PATH, encoding="utf-8") as f:
+            return json.load(f)["markets"]
+    except (OSError, ValueError, KeyError):
+        return {}
+
+
 def analyze_ticker(symbol, name):
     try:
         hist = yf.Ticker(symbol).history(period="1y", interval="1d")
@@ -914,6 +926,8 @@ def analyze_ticker(symbol, name):
         return None
     if hist is None or len(hist) < 30:
         return None
+    if math.isnan(hist["Close"].iloc[-1]):
+        return BLANK
 
     closes = hist["Close"].ffill().bfill()
     volumes = hist["Volume"].fillna(0)
@@ -976,13 +990,18 @@ def analyze_ticker(symbol, name):
 
 def main():
     output = {"updated_at": datetime.datetime.utcnow().isoformat() + "Z", "markets": {}}
+    saved = load_saved()
 
     for market_key, market in SECTORS.items():
-        sectors_out = []
+        sectors_out, blank = [], 0
+        old = {s["code"]: s for sec in saved.get(market_key, {}).get("sectors", []) for s in sec["stocks"]}
         for sector_name, tickers in market["sectors"].items():
             stocks = []
             for symbol, name in tickers.items():
                 row = analyze_ticker(symbol, name)
+                if row is BLANK:
+                    blank += 1
+                    row = old.get(symbol.replace(".SR", ""))
                 if row:
                     stocks.append(row)
             if stocks:
@@ -992,6 +1011,10 @@ def main():
                     "score": sector_score,
                     "stocks": sorted(stocks, key=lambda s: s["accumulation_score"], reverse=True),
                 })
+        if old and blank > len(old) / 2:
+            print(f"{market['label']}: أسعار آخر جلسة غير منشورة لـ {blank} سهم، أبقينا آخر بيانات محفوظة")
+            output["markets"][market_key] = saved[market_key]
+            continue
         sectors_out.sort(key=lambda s: s["score"], reverse=True)
         output["markets"][market_key] = {
             "label": market["label"],
